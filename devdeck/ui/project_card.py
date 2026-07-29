@@ -8,11 +8,13 @@ from PySide6.QtWidgets import (QAbstractButton, QFrame, QHBoxLayout, QLabel,
 
 # state -> light colour
 _LIGHT_COLORS = {
-    "stopped": "#c0392b",   # red
-    "error": "#c0392b",     # red
-    "starting": "#f39c12",  # amber
-    "stopping": "#f39c12",  # amber
-    "running": "#27ae60",   # green
+    "stopped": "#c0392b",       # red
+    "error": "#c0392b",         # red
+    "starting": "#f39c12",      # amber
+    "stopping": "#f39c12",      # amber
+    "setup_running": "#f39c12",  # amber
+    "needs_setup": "#7f8c8d",   # grey - not broken, just not installed yet
+    "running": "#27ae60",       # green
 }
 
 
@@ -69,13 +71,18 @@ class ToggleSwitch(QAbstractButton):
 
 
 class ProjectCard(QFrame):
-    toggled = Signal(object, bool)   # (project, want_on)
-    open_log = Signal(object)        # (project)
+    toggled = Signal(object, bool)     # (project, want_on)
+    open_log = Signal(object)          # (project)
+    setup_requested = Signal(object)   # (project)
 
-    def __init__(self, project, parent=None) -> None:
+    def __init__(self, project, readiness=None, parent=None) -> None:
         super().__init__(parent)
         self.project = project
         self.state = "stopped"
+        # A project whose dependencies aren't installed can't be launched, so
+        # the toggle stays disabled until Set up has run.
+        self.ready = readiness.ready if readiness else True
+        self.setup_reason = readiness.reason if readiness else ""
         self.setObjectName("projectCard")
         self.setFrameShape(QFrame.StyledPanel)
 
@@ -104,6 +111,13 @@ class ProjectCard(QFrame):
         self.log_btn.setToolTip("Open this project's log file")
         self.log_btn.clicked.connect(lambda: self.open_log.emit(self.project))
 
+        self.setup_btn = QToolButton()
+        self.setup_btn.setText("Set up")
+        self.setup_btn.setToolTip("Install this project's dependencies")
+        self.setup_btn.clicked.connect(
+            lambda: self.setup_requested.emit(self.project))
+        self.setup_btn.setVisible(not self.ready)
+
         text_col = QVBoxLayout()
         text_col.setSpacing(2)
         top_row = QHBoxLayout()
@@ -119,10 +133,20 @@ class ProjectCard(QFrame):
         layout.setSpacing(12)
         layout.addWidget(self.light, 0, Qt.AlignVCenter)
         layout.addLayout(text_col, 1)
+        layout.addWidget(self.setup_btn, 0, Qt.AlignVCenter)
         layout.addWidget(self.log_btn, 0, Qt.AlignVCenter)
         layout.addWidget(self.toggle, 0, Qt.AlignVCenter)
 
         self.set_state("stopped")
+
+    def set_readiness(self, readiness) -> None:
+        """Apply a fresh Readiness (after a scan, or once Set up succeeds)."""
+        self.ready = readiness.ready
+        self.setup_reason = readiness.reason
+        self.setup_btn.setVisible(not self.ready)
+        self.setup_btn.setEnabled(True)
+        if self.state in ("stopped", "needs_setup"):
+            self.set_state("stopped")
 
     def _on_clicked(self) -> None:
         # Qt has already flipped isChecked() by the time clicked fires.
@@ -136,8 +160,12 @@ class ProjectCard(QFrame):
 
     def set_state(self, state: str, url: str | None = None,
                   message: str | None = None) -> None:
+        # A stopped-but-unprepared project shows as needs_setup instead.
+        if state == "stopped" and not self.ready:
+            state = "needs_setup"
         self.state = state
         self.light.set_color(_LIGHT_COLORS.get(state, "#c0392b"))
+        self.setup_btn.setVisible(not self.ready and state != "setup_running")
 
         if state == "running":
             self._set_checked(True)
@@ -154,13 +182,28 @@ class ProjectCard(QFrame):
             self.toggle.setEnabled(False)
             self.info.setText("stopping…")
             self.setToolTip("")
+        elif state == "setup_running":
+            self._set_checked(False)
+            self.toggle.setEnabled(False)
+            self.log_btn.setEnabled(False)
+            self.info.setText(message or "setting up…")
+            self.setToolTip("Installing dependencies – click Log when it finishes")
+        elif state == "needs_setup":
+            self._set_checked(False)
+            self.toggle.setEnabled(False)   # can't launch until deps exist
+            self.log_btn.setEnabled(True)
+            self.info.setText(self.setup_reason or "needs setup")
+            self.setToolTip(
+                "Click Set up to install this project's dependencies")
         elif state == "error":
             self._set_checked(False)
             self.toggle.setEnabled(True)
+            self.log_btn.setEnabled(True)
             self.info.setText("error – click Log for details")
             self.setToolTip(message or "Launch failed")
         else:  # stopped
             self._set_checked(False)
             self.toggle.setEnabled(True)
+            self.log_btn.setEnabled(True)
             self.info.setText("")
             self.setToolTip("")

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import threading
 import time
@@ -19,10 +18,10 @@ from typing import Optional
 
 import psutil
 
-from .config import (DEFAULT_STARTUP_TIMEOUT, STARTUP_TIMEOUTS, STATE_FILE,
-                     log_path)
+from .config import STATE_FILE, log_path, startup_timeout
 from .discovery import Project
 from .ports import find_free_port, is_port_listening
+from .provision import python_for, system_python
 
 # Detach the child from our Ctrl-C/console group so it has its own process group.
 CREATE_NEW_PROCESS_GROUP = 0x00000200
@@ -51,15 +50,6 @@ def _tail(path: str | Path, n: int = 40) -> str:
     return "\n".join(lines[-n:]).strip()
 
 
-def _python_for(root: Path) -> str:
-    """Prefer the project's own venv interpreter; never use sys.executable
-    (that is DevDeck.exe once frozen). Fall back to a system python."""
-    venv_py = root / ".venv" / "Scripts" / "python.exe"
-    if venv_py.exists():
-        return str(venv_py)
-    return shutil.which("python") or shutil.which("py") or "python"
-
-
 class ProcessManager:
     def __init__(self) -> None:
         self._running: dict[str, RunningApp] = {}
@@ -75,13 +65,32 @@ class ProcessManager:
         extra_env: dict[str, str] = {}
         run_cwd = str(root)
 
+        # A devdeck.json "command" wins over everything below.
+        if project.command:
+            cmd = [part.replace("{port}", str(port)) for part in project.command]
+            return cmd, env, run_cwd
+
         if t == "streamlit":
-            cmd = [_python_for(root), "-m", "streamlit", "run", "app.py",
+            cmd = [python_for(root), "-m", "streamlit", "run",
+                   project.entry or "app.py",
                    "--server.port", str(port), "--server.headless", "true"]
         elif t == "gradio":
-            cmd = [_python_for(root), "app.py"]
+            cmd = [python_for(root), project.entry or "app.py"]
             extra_env = {"GRADIO_SERVER_PORT": str(port),
                          "GRADIO_SERVER_NAME": "127.0.0.1"}
+        elif t == "fastapi":
+            # Convention: the ASGI app object is named `app` in the entry
+            # module. If a project names it differently, devdeck.json's
+            # "command" is the override.
+            module = Path(project.entry or "main.py").stem
+            cmd = [python_for(root), "-m", "uvicorn", f"{module}:app",
+                   "--host", "127.0.0.1", "--port", str(port)]
+        elif t == "flask":
+            cmd = [python_for(root), "-m", "flask", "--app",
+                   project.entry or "app.py", "run", "--port", str(port)]
+        elif t == "nextjs":
+            cmd = ["cmd", "/c", "npm", "run", project.npm_script or "dev",
+                   "--", "--port", str(port)]
         elif t == "vite":
             cmd = ["cmd", "/c", "npm", "run", project.npm_script or "dev",
                    "--", "--port", str(port)]
@@ -93,8 +102,7 @@ class ProcessManager:
             cmd = ["dotnet", "run", "--project", str(project.csproj),
                    "--urls", f"http://localhost:{port}"]
         elif t == "static":
-            py = shutil.which("python") or shutil.which("py") or "python"
-            cmd = [py, "-m", "http.server", str(port)]
+            cmd = [system_python(), "-m", "http.server", str(port)]
         else:
             raise LaunchError(f"Don't know how to launch type '{t}'.")
 
@@ -129,7 +137,7 @@ class ProcessManager:
             log_f.close()
             raise LaunchError(f"Could not launch: {e}")
 
-        timeout = STARTUP_TIMEOUTS.get(project.type, DEFAULT_STARTUP_TIMEOUT)
+        timeout = startup_timeout(project.type)
         deadline = time.time() + timeout
         actual_port = None
         while time.time() < deadline:
